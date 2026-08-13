@@ -1,0 +1,21 @@
+name: api_track_log
+description: >-
+  SDK ghi log API call cho app mobile NDS (BBS, SPVB): lưu 100% log vào SQLite
+  trước khi gửi (kill app không mất log), batch gửi về service api-log-event,
+  kèm connection probe chẩn đoán lỗi kết nối (DNS/DoH/TCP/TLS).
+version: 1.0.0
+homepage: https://github.com/ndsvn/api_track_log
+publish_to: none
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+  flutter: ">=3.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  sqflite: ^2.3.0
+  path: ^1.8.3
+
+dev_dependencies:
+  flutter_lints: ^4.0.0

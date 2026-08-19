@@ -123,7 +123,7 @@ class ApiTrackLog with WidgetsBindingObserver {
       'request_size': requestSize,
       'response_size': responseSize,
       if (isError && errorMessage.isNotEmpty) 'error_message': errorMessage,
-      if (isError && curl.isNotEmpty) 'curl': _cut(curl, 8000),
+      if (curl.isNotEmpty) 'curl': _cut(curl, 8000),
       if (isError && responseBody.isNotEmpty)
         'response_body': _cut(responseBody, 8000),
     };

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0
+
+- Mới: `DurableQueue` - cùng cơ chế bền của log API (ghi SQLite trước, gửi
+  xong mới xoá, kill app không mất, mở lại gửi tiếp) cho dữ liệu khác: event
+  app, thao tác giao diện... Gửi lô về endpoint tuỳ chọn (đổi được lúc chạy),
+  `add(..., urgent: true)` gửi ngay, `beforeSend` sửa dòng trước khi gửi,
+  400/401 bỏ hẳn, 5xx / mất mạng giữ lại. Không mở được SQLite thì lùi về
+  RAM.
+- DB nâng lên v2: thêm cột `queue` (một file DB, nhiều hàng đợi độc lập). Log
+  API cũ nằm sẵn trong máy giữ nguyên, thuộc hàng `api_logs`.
+- `ApiTrackLog` dùng chung DB / bộ gửi với `DurableQueue`; hành vi log API
+  không đổi.
+
 ## 1.1.1
 
 - Fix: log lỗi bị gửi đi TRƯỚC khi connection probe xong (flush do log khác

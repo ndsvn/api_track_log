@@ -33,7 +33,7 @@ dependencies:
   api_track_log:
     git:
       url: https://github.com/ndsvn/api_track_log.git
-      ref: v1.0.0
+      ref: v1.2.0
 ```
 
 ## Dùng
@@ -90,6 +90,36 @@ try {
 | `ConnectionProbe.run(host)` | Chạy probe độc lập (export sẵn nếu app muốn tự dùng) |
 
 Cấu hình đầy đủ xem `ApiTrackLogConfig` (`flushInterval`, `batchSize`, `maxRows`, `retention`, `probeThrottle`, `sendTimeout`, `debug`).
+
+## DurableQueue - hàng đợi bền cho dữ liệu khác (event app, thao tác...)
+
+Cùng nguyên tắc **không mất dữ liệu** như log API, dùng cho bất kỳ dòng JSON
+nào cần gửi lô về một endpoint:
+
+```dart
+final events = DurableQueue(
+  name: 'events', // mỗi hàng một tên, không dùng 'api_logs'
+  endpoint: 'https://api-log.bonbonshop.vn/v1/events/batch',
+  apiKey: '<key của app>',
+  // tuỳ chọn: sửa / bỏ dòng ngay trước khi gửi (null = bỏ)
+  beforeSend: (e) => {...e, 'UserId': currentUserId},
+);
+
+events.add({'EventName': 'screen_view', ...});                 // ghi SQLite
+events.add({'EventName': 'order_created', ...}, urgent: true); // ghi + gửi ngay
+events.endpoint = newHost;                                     // đổi lúc chạy
+```
+
+| | |
+|---|---|
+| Gửi khi | mỗi `flushInterval` (15s), đủ `batchSize` (50), app inactive/paused, `urgent: true`, mở app (dòng tồn) |
+| 2xx | xoá |
+| 400 / 401 | xoá (dữ liệu / khoá sai, gửi lại cũng thế) |
+| mất mạng / timeout / 5xx | giữ, chu kỳ sau gửi lại |
+| Chống phình | `maxRows` (5.000) / hàng + `retention` 7 ngày |
+| Không mở được SQLite | lùi về RAM (test, lỗi đĩa) - vẫn gửi, chỉ mất tính bền |
+
+Chung 1 file DB với log API (`api_track_log.db`, cột `queue`), các hàng độc lập.
 
 ## Phân loại lỗi
 

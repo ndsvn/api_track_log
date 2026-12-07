@@ -32,12 +32,13 @@ class ApiTrackLog with WidgetsBindingObserver {
   static final ApiTrackLog instance = ApiTrackLog._();
 
   ApiTrackLogConfig? _config;
-  final LogStorage _storage = LogStorage();
+  final LogStorage _storage = LogStorage.shared;
   BatchSender? _sender;
   Timer? _timer;
   bool _flushing = false;
   bool _lifecycleAttached = false;
   int _insertsSincePurge = 0;
+
   /// Probe gần nhất theo host: mọi log lỗi cùng host trong cửa sổ throttle
   /// dùng chung kết quả (kể cả khi probe còn đang chạy) thay vì bỏ trống.
   final Map<String, _SharedProbe> _probes = {};
@@ -60,7 +61,11 @@ class ApiTrackLog with WidgetsBindingObserver {
     await _storage.open();
     await _storage.resetSending(); // app kill giữa lúc gửi → gửi lại
     await _storage.purge(config.retention, config.maxRows);
-    _sender = BatchSender(config);
+    _sender = BatchSender(
+      endpoint: () => config.endpoint,
+      apiKey: config.apiKey,
+      sendTimeout: config.sendTimeout,
+    );
     _config = config;
     _timer = Timer.periodic(config.flushInterval, (_) => flush());
     unawaited(flush()); // log tồn của phiên trước
@@ -225,7 +230,8 @@ class ApiTrackLog with WidgetsBindingObserver {
         final batch = await _storage.takeBatch(config.batchSize);
         if (batch.isEmpty) break;
         final ids = [for (final b in batch) b.id];
-        if (await sender.send([for (final b in batch) b.payload])) {
+        final status = await sender.send([for (final b in batch) b.payload]);
+        if (status >= 200 && status < 300) {
           await _storage.deleteByIds(ids);
         } else {
           await _storage.releaseByIds(ids);

@@ -5,6 +5,9 @@ import 'package:sqflite/sqflite.dart';
 class _Status {
   static const pending = 0;
   static const sending = 1;
+  /// Log lỗi đang chờ kết quả connection probe - flush KHÔNG được lấy, nếu
+  /// không sẽ gửi đi bản thiếu dns_ok/doh_ok/ref_ok/diag.
+  static const probing = 2;
 }
 
 /// 1 dòng log đã persist, payload là JSON string sẵn sàng gửi.
@@ -49,23 +52,30 @@ class LogStorage {
   bool get isOpen => _db != null;
 
   /// Ghi 1 log, trả về id để có thể update thêm kết quả probe sau.
-  Future<int> insert(String payload, {required bool isError}) {
+  /// [holdForProbe]: giữ dòng ở trạng thái probing (chưa gửi) tới khi gọi
+  /// [completeProbe].
+  Future<int> insert(String payload,
+      {required bool isError, bool holdForProbe = false}) {
     return _db!.insert(_table, {
       'payload': payload,
       'is_error': isError ? 1 : 0,
-      'status': _Status.pending,
+      'status': holdForProbe ? _Status.probing : _Status.pending,
       'retry_count': 0,
       'created_at': DateTime.now().millisecondsSinceEpoch,
     });
   }
 
-  /// Cập nhật payload (đính kết quả connection probe vào log lỗi đã ghi).
-  Future<void> updatePayload(int id, String payload) async {
+  /// Probe xong: đính kết quả vào payload (nếu có) và thả dòng về pending
+  /// để flush gửi đi.
+  Future<void> completeProbe(int id, {String? payload}) async {
     await _db!.update(
       _table,
-      {'payload': payload},
-      where: 'id = ?',
-      whereArgs: [id],
+      {
+        if (payload != null) 'payload': payload,
+        'status': _Status.pending,
+      },
+      where: 'id = ? AND status = ?',
+      whereArgs: [id, _Status.probing],
     );
   }
 
@@ -115,13 +125,15 @@ class LogStorage {
     );
   }
 
-  /// Gọi lúc init: dòng kẹt ở sending (app bị kill giữa lúc gửi) → pending.
+  /// Gọi lúc init: dòng kẹt ở sending (app bị kill giữa lúc gửi) hoặc
+  /// probing (kill giữa lúc probe) → pending. Log lỗi gốc vẫn được gửi,
+  /// chỉ thiếu kết quả probe.
   Future<void> resetSending() async {
     await _db!.update(
       _table,
       {'status': _Status.pending},
-      where: 'status = ?',
-      whereArgs: [_Status.sending],
+      where: 'status IN (?, ?)',
+      whereArgs: [_Status.sending, _Status.probing],
     );
   }
 

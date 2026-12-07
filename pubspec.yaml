@@ -3,7 +3,7 @@ description: >-
   SDK ghi log API call cho app mobile NDS (BBS, SPVB): lưu 100% log vào SQLite
   trước khi gửi (kill app không mất log), batch gửi về service api-log-event,
   kèm connection probe chẩn đoán lỗi kết nối (DNS/DoH/TCP/TLS).
-version: 1.1.0
+version: 1.1.1
 homepage: https://github.com/ndsvn/api_track_log
 publish_to: none
 

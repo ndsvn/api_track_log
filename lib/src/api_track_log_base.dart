@@ -38,7 +38,13 @@ class ApiTrackLog with WidgetsBindingObserver {
   bool _flushing = false;
   bool _lifecycleAttached = false;
   int _insertsSincePurge = 0;
-  final Map<String, int> _lastProbeAtMs = {};
+  /// Probe gần nhất theo host: mọi log lỗi cùng host trong cửa sổ throttle
+  /// dùng chung kết quả (kể cả khi probe còn đang chạy) thay vì bỏ trống.
+  final Map<String, _SharedProbe> _probes = {};
+
+  /// Chặn trên cho 1 lần probe (tổng timeout các bước ~30s) - dòng log không
+  /// bị giữ lại mãi nếu probe treo.
+  static const _probeHardTimeout = Duration(seconds: 40);
 
   // context - đính vào mọi log entry
   String _userId = '', _userPhone = '', _brandId = '';
@@ -155,37 +161,54 @@ class ApiTrackLog with WidgetsBindingObserver {
       if (curl.isNotEmpty) 'curl': _cut(curl, 8000),
     };
 
-    int? id;
+    final host = Uri.tryParse(url)?.host ?? '';
+    final probe = shouldProbe(c.errorType) && host.isNotEmpty;
+
+    // Ghi ngay (bền trước đã) nhưng GIỮ ở trạng thái probing: flush do các
+    // log khác kích hoạt trong lúc probe chạy không được gửi bản thiếu diag.
+    final int id;
     try {
-      id = await _storage.insert(jsonEncode(entry), isError: true);
+      id = await _storage.insert(jsonEncode(entry),
+          isError: true, holdForProbe: probe);
     } catch (_) {
       return; // storage hỏng cũng không được làm vỡ flow gọi API
     }
 
-    if (shouldProbe(c.errorType)) {
-      final host = Uri.tryParse(url)?.host ?? '';
-      if (host.isNotEmpty && _canProbe(host)) {
-        try {
-          final p = await ConnectionProbe.run(host);
-          if (p.conclusion.isNotEmpty && p.conclusion != 'reachable') {
-            entry['error_type'] = p.conclusion;
-          }
-          entry['error_phase'] = p.errorPhase;
-          entry['dns_ok'] = p.dns.code;
-          entry['dns_ms'] = p.dns.ms;
-          entry['dns_ip'] = p.dnsIp;
-          entry['doh_ok'] = p.doh.code;
-          entry['doh_ms'] = p.doh.ms;
-          entry['doh_ip'] = p.dohIp;
-          entry['tcp_ok'] = p.tcp.code;
-          entry['tcp_ms'] = p.tcp.ms;
-          entry['tls_ok'] = p.tls.code;
-          entry['tls_ms'] = p.tls.ms;
-          entry['ref_ok'] = p.ref.code;
-          entry['diag'] = jsonEncode(p.toJson());
-          await _storage.updatePayload(id, jsonEncode(entry));
-        } catch (_) {}
+    if (probe) {
+      String? payload;
+      try {
+        final shared = _probeFor(host, id);
+        final p = await shared.result.timeout(_probeHardTimeout);
+        if (p.conclusion.isNotEmpty && p.conclusion != 'reachable') {
+          entry['error_type'] = p.conclusion;
+        }
+        entry['error_phase'] = p.errorPhase;
+        entry['dns_ok'] = p.dns.code;
+        entry['dns_ms'] = p.dns.ms;
+        entry['dns_ip'] = p.dnsIp;
+        entry['doh_ok'] = p.doh.code;
+        entry['doh_ms'] = p.doh.ms;
+        entry['doh_ip'] = p.dohIp;
+        entry['tcp_ok'] = p.tcp.code;
+        entry['tcp_ms'] = p.tcp.ms;
+        entry['tls_ok'] = p.tls.code;
+        entry['tls_ms'] = p.tls.ms;
+        entry['ref_ok'] = p.ref.code;
+        entry['diag'] = jsonEncode({
+          ...p.toJson(),
+          // dùng lại probe của log khác cùng host: probe_age_ms = log này
+          // xảy ra sau lúc bắt đầu probe bao lâu
+          if (shared.ownerId != id) 'shared': true,
+          'probe_age_ms':
+              DateTime.now().millisecondsSinceEpoch - shared.startedAtMs,
+        });
+        payload = jsonEncode(entry);
+      } catch (e) {
+        _debugLog('probe error: $e');
       }
+      try {
+        await _storage.completeProbe(id, payload: payload);
+      } catch (_) {}
     }
     unawaited(flush()); // log lỗi là dữ liệu quý - đẩy đi sớm
   }
@@ -252,14 +275,17 @@ class ApiTrackLog with WidgetsBindingObserver {
         'session_id': _sessionId,
       };
 
-  bool _canProbe(String host) {
+  /// Probe cho host: trong cửa sổ throttle thì trả về probe đã có (đang
+  /// chạy hoặc đã xong), quá cửa sổ thì chạy probe mới. Server sập vẫn chỉ
+  /// tối đa 1 probe / host / probeThrottle.
+  _SharedProbe _probeFor(String host, int logId) {
     final now = DateTime.now().millisecondsSinceEpoch;
-    final last = _lastProbeAtMs[host] ?? 0;
-    final throttle =
-        _config?.probeThrottle.inMilliseconds ?? 60000;
-    if (now - last < throttle) return false;
-    _lastProbeAtMs[host] = now;
-    return true;
+    final throttle = _config?.probeThrottle.inMilliseconds ?? 60000;
+    final last = _probes[host];
+    if (last != null && now - last.startedAtMs < throttle) return last;
+    final fresh = _SharedProbe(now, ConnectionProbe.run(host), logId);
+    _probes[host] = fresh;
+    return fresh;
   }
 
   void _debugLog(String msg) {
@@ -283,4 +309,14 @@ class ApiTrackLog with WidgetsBindingObserver {
     _config = null;
     _sender = null;
   }
+}
+
+class _SharedProbe {
+  _SharedProbe(this.startedAtMs, this.result, this.ownerId);
+
+  final int startedAtMs;
+  final Future<ProbeResult> result;
+
+  /// Log đã kích hoạt probe này; các log khác cùng host là dùng chung.
+  final int ownerId;
 }

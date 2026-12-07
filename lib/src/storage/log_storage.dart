@@ -21,9 +21,14 @@ class StoredLog {
 /// Tầng bền vững: mọi dòng ghi vào SQLite trước, gửi xong mới xóa.
 /// Kill app / mất mạng không mất - mở lại gửi tiếp.
 ///
-/// Một file DB, nhiều hàng đợi (cột `queue`): log API của ApiTrackLog nằm ở
-/// hàng [apiLogsQueue], mỗi DurableQueue (event app, thao tác...) một hàng
-/// riêng. Các hàng độc lập: lấy / trả / dọn của hàng này không đụng hàng khác.
+/// Một file DB, nhiều hàng đợi độc lập (lấy / trả / dọn của hàng này không
+/// đụng hàng khác):
+/// - [apiLogsQueue]: log API của ApiTrackLog, bảng `api_logs` - GIỮ NGUYÊN
+///   schema v1.
+/// - Hàng khác (DurableQueue: event app, thao tác...): bảng `queue_items`,
+///   phân biệt bằng cột `queue`. Bảng riêng để bản app cũ (SDK <= 1.1.x, chỉ
+///   biết `api_logs`) lỡ được cài đè lên bản mới cũng không lấy nhầm event
+///   gửi vào endpoint log API.
 class LogStorage {
   LogStorage._();
 
@@ -31,11 +36,13 @@ class LogStorage {
   static final LogStorage shared = LogStorage._();
 
   static const String apiLogsQueue = 'api_logs';
-  static const _table = 'api_logs';
+  static const _apiTable = 'api_logs';
+  static const _qTable = 'queue_items';
   static const _dbName = 'api_track_log.db';
 
   Database? _db;
   Future<void>? _opening;
+  Future<void>? _closing;
   int _users = 0;
 
   /// Mở DB (đếm số nơi đang dùng; mở thật 1 lần). Lỗi thì throw - lần gọi
@@ -52,15 +59,17 @@ class LogStorage {
   }
 
   Future<void> _open() async {
+    // Đóng dở của lượt trước: chờ xong, kẻo sqflite trả lại đúng kết nối đang
+    // bị đóng.
+    await _closing;
     final dir = await getDatabasesPath();
     _db = await openDatabase(
       join(dir, _dbName),
       version: 2,
       onCreate: (db, version) async {
         await db.execute('''
-          CREATE TABLE $_table (
+          CREATE TABLE $_apiTable (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            queue TEXT NOT NULL DEFAULT '$apiLogsQueue',
             payload TEXT NOT NULL,
             is_error INTEGER NOT NULL DEFAULT 0,
             status INTEGER NOT NULL DEFAULT 0,
@@ -69,31 +78,52 @@ class LogStorage {
           )
         ''');
         await db.execute(
-          'CREATE INDEX idx_queue_status_id ON $_table(queue, status, id)',
+          'CREATE INDEX idx_status_id ON $_apiTable(status, id)',
         );
         await db.execute(
-          'CREATE INDEX idx_created_at ON $_table(created_at)',
+          'CREATE INDEX idx_created_at ON $_apiTable(created_at)',
         );
+        await _createQueueTable(db);
       },
+      // v1 -> v2: chỉ THÊM bảng queue_items, không đụng api_logs. Bản cũ cài
+      // đè (hạ version) rồi lên lại: IF NOT EXISTS, không lỗi.
       onUpgrade: (db, from, to) async {
-        if (from < 2) {
-          // v1 chỉ có log API: dòng cũ thuộc hàng api_logs (giá trị mặc định).
-          await db.execute(
-            "ALTER TABLE $_table ADD COLUMN queue TEXT NOT NULL "
-            "DEFAULT '$apiLogsQueue'",
-          );
-          await db.execute('DROP INDEX IF EXISTS idx_status_id');
-          await db.execute(
-            'CREATE INDEX idx_queue_status_id ON $_table(queue, status, id)',
-          );
-        }
+        if (from < 2) await _createQueueTable(db);
       },
+    );
+  }
+
+  static Future<void> _createQueueTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $_qTable (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        queue TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status INTEGER NOT NULL DEFAULT 0,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_q_queue_status_id '
+      'ON $_qTable(queue, status, id)',
     );
   }
 
   bool get isOpen => _db != null;
 
   static String _in(int n) => List.filled(n, '?').join(',');
+
+  static bool _isApi(String queue) => queue == apiLogsQueue;
+  static String _tableOf(String queue) => _isApi(queue) ? _apiTable : _qTable;
+
+  /// Điều kiện lọc theo hàng (+ điều kiện thêm [w]) và tham số tương ứng.
+  static (String, List<Object?>) _where(
+    String queue,
+    String w,
+    List<Object?> args,
+  ) =>
+      _isApi(queue) ? (w, args) : ('queue = ? AND $w', [queue, ...args]);
 
   /// Ghi 1 dòng, trả về id để có thể update thêm kết quả probe sau.
   /// [holdForProbe]: giữ dòng ở trạng thái probing (chưa gửi) tới khi gọi
@@ -104,13 +134,22 @@ class LogStorage {
     bool isError = false,
     bool holdForProbe = false,
   }) {
-    return _db!.insert(_table, {
-      'queue': queue,
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!_isApi(queue)) {
+      return _db!.insert(_qTable, {
+        'queue': queue,
+        'payload': payload,
+        'status': _Status.pending,
+        'retry_count': 0,
+        'created_at': now,
+      });
+    }
+    return _db!.insert(_apiTable, {
       'payload': payload,
       'is_error': isError ? 1 : 0,
       'status': holdForProbe ? _Status.probing : _Status.pending,
       'retry_count': 0,
-      'created_at': DateTime.now().millisecondsSinceEpoch,
+      'created_at': now,
     });
   }
 
@@ -118,7 +157,7 @@ class LogStorage {
   /// để flush gửi đi.
   Future<void> completeProbe(int id, {String? payload}) async {
     await _db!.update(
-      _table,
+      _apiTable,
       {
         if (payload != null) 'payload': payload,
         'status': _Status.pending,
@@ -134,19 +173,21 @@ class LogStorage {
     int limit, {
     String queue = apiLogsQueue,
   }) async {
+    final table = _tableOf(queue);
+    final (where, args) = _where(queue, 'status = ?', [_Status.pending]);
     return _db!.transaction((txn) async {
       final rows = await txn.query(
-        _table,
+        table,
         columns: ['id', 'payload'],
-        where: 'queue = ? AND status = ?',
-        whereArgs: [queue, _Status.pending],
+        where: where,
+        whereArgs: args,
         orderBy: 'id ASC',
         limit: limit,
       );
       if (rows.isEmpty) return const <StoredLog>[];
       final ids = rows.map((r) => r['id'] as int).toList();
       await txn.update(
-        _table,
+        table,
         {'status': _Status.sending},
         where: 'id IN (${_in(ids.length)})',
         whereArgs: ids,
@@ -157,21 +198,27 @@ class LogStorage {
     });
   }
 
-  /// Gửi thành công - xóa hẳn.
-  Future<void> deleteByIds(List<int> ids) async {
+  /// Gửi thành công - xóa hẳn. [queue] phải là hàng đã lấy ra các id này.
+  Future<void> deleteByIds(
+    List<int> ids, {
+    String queue = apiLogsQueue,
+  }) async {
     if (ids.isEmpty) return;
     await _db!.delete(
-      _table,
+      _tableOf(queue),
       where: 'id IN (${_in(ids.length)})',
       whereArgs: ids,
     );
   }
 
   /// Gửi fail - trả về pending để lần flush sau thử lại.
-  Future<void> releaseByIds(List<int> ids) async {
+  Future<void> releaseByIds(
+    List<int> ids, {
+    String queue = apiLogsQueue,
+  }) async {
     if (ids.isEmpty) return;
     await _db!.rawUpdate(
-      'UPDATE $_table SET status = ?, retry_count = retry_count + 1 '
+      'UPDATE ${_tableOf(queue)} SET status = ?, retry_count = retry_count + 1 '
       'WHERE id IN (${_in(ids.length)})',
       [_Status.pending, ...ids],
     );
@@ -182,11 +229,16 @@ class LogStorage {
   /// chỉ thiếu kết quả probe. Chỉ đụng hàng của mình: hàng khác có thể đang
   /// gửi dở.
   Future<void> resetSending({String queue = apiLogsQueue}) async {
+    final (where, args) = _where(
+      queue,
+      'status IN (?, ?)',
+      [_Status.sending, _Status.probing],
+    );
     await _db!.update(
-      _table,
+      _tableOf(queue),
       {'status': _Status.pending},
-      where: 'queue = ? AND status IN (?, ?)',
-      whereArgs: [queue, _Status.sending, _Status.probing],
+      where: where,
+      whereArgs: args,
     );
   }
 
@@ -198,22 +250,23 @@ class LogStorage {
     String queue = apiLogsQueue,
   }) async {
     final cutoff = DateTime.now().subtract(retention).millisecondsSinceEpoch;
-    await _db!.delete(
-      _table,
-      where: 'queue = ? AND created_at < ?',
-      whereArgs: [queue, cutoff],
-    );
+    final table = _tableOf(queue);
+    final (where, args) = _where(queue, 'created_at < ?', [cutoff]);
+    await _db!.delete(table, where: where, whereArgs: args);
+    final (keep, keepArgs) = _where(queue, '1 = 1', const []);
+    final (outer, outerArgs) = _where(queue, 'id NOT IN', const []);
     await _db!.rawDelete(
-      'DELETE FROM $_table WHERE queue = ? AND id NOT IN '
-      '(SELECT id FROM $_table WHERE queue = ? ORDER BY id DESC LIMIT ?)',
-      [queue, queue, maxRows],
+      'DELETE FROM $table WHERE $outer '
+      '(SELECT id FROM $table WHERE $keep ORDER BY id DESC LIMIT ?)',
+      [...outerArgs, ...keepArgs, maxRows],
     );
   }
 
   Future<int> pendingCount({String queue = apiLogsQueue}) async {
+    final (where, args) = _where(queue, 'status = ?', [_Status.pending]);
     final rows = await _db!.rawQuery(
-      'SELECT COUNT(*) AS c FROM $_table WHERE queue = ? AND status = ?',
-      [queue, _Status.pending],
+      'SELECT COUNT(*) AS c FROM ${_tableOf(queue)} WHERE $where',
+      args,
     );
     return rows.first['c'] as int;
   }
@@ -225,6 +278,13 @@ class LogStorage {
     final db = _db;
     _db = null;
     _opening = null;
-    await db?.close();
+    if (db == null) return;
+    final c = db.close();
+    _closing = c;
+    try {
+      await c;
+    } finally {
+      if (identical(_closing, c)) _closing = null;
+    }
   }
 }

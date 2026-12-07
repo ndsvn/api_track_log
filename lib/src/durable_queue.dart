@@ -76,7 +76,9 @@ class DurableQueue with WidgetsBindingObserver {
   final LogStorage _storage = LogStorage.shared;
   Future<bool>? _starting;
   bool _durable = false;
-  bool _stopped = false;
+  // Tăng mỗi lần dispose: _start đang chạy dở thấy khác thì không tạo timer /
+  // observer nữa (không rò timer sau dispose).
+  int _gen = 0;
   Timer? _timer;
 
   Future<void>? _inflight;
@@ -104,20 +106,25 @@ class DurableQueue with WidgetsBindingObserver {
     await (_starting ??= _start());
   }
 
+  /// Trả về true nếu đã giữ 1 lượt mở DB (dispose phải trả lại).
   Future<bool> _start() async {
-    _stopped = false;
+    final gen = _gen;
+    var opened = false;
+    var durable = false;
     try {
       await _storage.open();
+      opened = true;
       await _storage.resetSending(queue: name);
       await _storage.purge(retention, maxRows, queue: name);
-      _durable = true;
-    } catch (_) {
-      _durable = false;
-    }
+      durable = true;
+    } catch (_) {}
+    if (gen != _gen) return opened; // đã dispose trong lúc mở DB
+    _durable = durable;
     if (flushOnBackground) WidgetsBinding.instance.addObserver(this);
+    _timer?.cancel();
     _timer = Timer.periodic(flushInterval, (_) => unawaited(flush()));
     unawaited(flush()); // dòng tồn của phiên trước
-    return _durable;
+    return opened;
   }
 
   /// Ghi 1 dòng (ghi đĩa trước, trả về khi đã ghi xong). [urgent]: gửi ngay
@@ -186,14 +193,14 @@ class DurableQueue with WidgetsBindingObserver {
       try {
         ok = await _send([for (final b in batch) b.payload]);
       } catch (_) {
-        await _storage.releaseByIds(ids);
+        await _storage.releaseByIds(ids, queue: name);
         return false;
       }
       if (!ok) {
-        await _storage.releaseByIds(ids);
+        await _storage.releaseByIds(ids, queue: name);
         return false;
       }
-      await _storage.deleteByIds(ids);
+      await _storage.deleteByIds(ids, queue: name);
     }
   }
 
@@ -240,15 +247,14 @@ class DurableQueue with WidgetsBindingObserver {
   /// Dừng timer, gỡ lifecycle, trả DB. Dòng chưa gửi vẫn nằm trong DB; gọi
   /// [add] / [start] lại thì chạy tiếp.
   Future<void> dispose() async {
-    if (_stopped) return;
-    _stopped = true;
+    final starting = _starting;
+    if (starting == null) return; // chưa chạy / đã dispose
+    _starting = null;
+    _gen++;
     _timer?.cancel();
     _timer = null;
-    final starting = _starting;
-    _starting = null;
-    if (starting == null) return;
     WidgetsBinding.instance.removeObserver(this);
-    if (await starting) await _storage.close();
     _durable = false;
+    if (await starting) await _storage.close();
   }
 }

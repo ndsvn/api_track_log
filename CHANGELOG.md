@@ -8,8 +8,10 @@
   `add(..., urgent: true)` gửi ngay, `beforeSend` sửa dòng trước khi gửi,
   400/401 bỏ hẳn, 5xx / mất mạng giữ lại. Không mở được SQLite thì lùi về
   RAM.
-- DB nâng lên v2: thêm cột `queue` (một file DB, nhiều hàng đợi độc lập). Log
-  API cũ nằm sẵn trong máy giữ nguyên, thuộc hàng `api_logs`.
+- DB nâng lên v2: chỉ THÊM bảng `queue_items` cho DurableQueue (cột `queue`
+  tách các hàng). Bảng `api_logs` giữ nguyên schema v1 - log API cũ trong máy
+  không bị đụng, và bản app cũ lỡ cài đè lên bản mới cũng không lấy nhầm event
+  gửi vào endpoint log API.
 - `ApiTrackLog` dùng chung DB / bộ gửi với `DurableQueue`; hành vi log API
   không đổi.
 

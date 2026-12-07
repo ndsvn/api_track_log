@@ -119,7 +119,8 @@ events.endpoint = newHost;                                     // đổi lúc ch
 | Chống phình | `maxRows` (5.000) / hàng + `retention` 7 ngày |
 | Không mở được SQLite | lùi về RAM (test, lỗi đĩa) - vẫn gửi, chỉ mất tính bền |
 
-Chung 1 file DB với log API (`api_track_log.db`, cột `queue`), các hàng độc lập.
+Chung 1 file DB với log API (`api_track_log.db`) nhưng bảng riêng (`queue_items`,
+cột `queue`); bảng `api_logs` của log API giữ nguyên. Các hàng độc lập.
 
 ## Phân loại lỗi
 

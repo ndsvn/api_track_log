@@ -200,22 +200,25 @@ void main() {
     await st.close();
   });
 
+  Future<Database> openV1(String path) =>
+      openDatabase(path, version: 1, onCreate: (db, v) async {
+        await db.execute('''
+          CREATE TABLE api_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            payload TEXT NOT NULL,
+            is_error INTEGER NOT NULL DEFAULT 0,
+            status INTEGER NOT NULL DEFAULT 0,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+          )''');
+        await db.execute('CREATE INDEX idx_status_id ON api_logs(status, id)');
+        await db.execute('CREATE INDEX idx_created_at ON api_logs(created_at)');
+      });
+
   test('nâng DB v1 (chỉ log API) lên v2: log cũ giữ nguyên, vẫn gửi được',
       () async {
     final path = p.join(dir.path, 'api_track_log.db');
-    final old = await openDatabase(path, version: 1, onCreate: (db, v) async {
-      await db.execute('''
-        CREATE TABLE api_logs (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          payload TEXT NOT NULL,
-          is_error INTEGER NOT NULL DEFAULT 0,
-          status INTEGER NOT NULL DEFAULT 0,
-          retry_count INTEGER NOT NULL DEFAULT 0,
-          created_at INTEGER NOT NULL
-        )''');
-      await db.execute('CREATE INDEX idx_status_id ON api_logs(status, id)');
-      await db.execute('CREATE INDEX idx_created_at ON api_logs(created_at)');
-    });
+    final old = await openV1(path);
     await old.insert('api_logs', {
       'payload': '{"old":1}',
       'created_at': DateTime.now().millisecondsSinceEpoch,
@@ -228,6 +231,34 @@ void main() {
     expect([for (final x in b) x.payload], ['{"old":1}']);
     expect(await st.takeBatch(10, queue: 'events'), isEmpty);
     await st.close();
+  });
+
+  test('cài đè bản cũ (SDK 1.1.x): code cũ chỉ thấy log API, không thấy event',
+      () async {
+    final x = await q();
+    server.nextStatus = 503;
+    await x.add({'e': 'order_created'}, urgent: true); // nằm lại trong DB
+    final st = LogStorage.shared;
+    await st.open();
+    await st.insert('{"api":1}');
+    await st.close();
+    await x.dispose();
+
+    // Bản cũ: mở DB version 1 (sqflite hạ version, không có onDowngrade) và
+    // đọc api_logs như LogStorage 1.1.0.
+    final path = p.join(dir.path, 'api_track_log.db');
+    final old = await openV1(path);
+    final rows = await old.query('api_logs', columns: ['payload']);
+    expect([for (final r in rows) r['payload']], ['{"api":1}']);
+    await old.close();
+
+    // Lên lại bản mới: event vẫn còn, gửi tiếp được.
+    server.nextStatus = 200;
+    final y = await q();
+    await y.flush();
+    expect(server.all, [
+      {'e': 'order_created'},
+    ]);
   });
 
   test('purge theo từng hàng: giữ maxRows dòng mới nhất', () async {
@@ -244,5 +275,31 @@ void main() {
     );
     expect(await st.pendingCount(), 1);
     await st.close();
+  });
+
+  test('ApiTrackLog vẫn chạy như cũ, chung DB với DurableQueue', () async {
+    final ev = await q();
+    await ApiTrackLog.instance.init(ApiTrackLogConfig(
+      endpoint: server.url.replaceFirst('events', 'logs'),
+      apiKey: 'k1',
+      env: 'qc',
+      flushInterval: const Duration(hours: 1),
+    ));
+    ApiTrackLog.instance.logCall(
+      method: 'GET',
+      url: 'https://x/y',
+      statusCode: 200,
+      durationMs: 5,
+    );
+    await ev.add({'e': 1});
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    await ApiTrackLog.instance.flush();
+    expect(server.all.length, 1);
+    expect((server.all.single as Map)['url'], 'https://x/y');
+    await ev.flush();
+    expect((server.all.last as Map)['e'], 1);
+    await ApiTrackLog.instance.dispose();
+    await ev.add({'e': 2}, urgent: true); // DB vẫn mở cho hàng còn lại
+    expect((server.all.last as Map)['e'], 2);
   });
 }

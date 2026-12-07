@@ -36,6 +36,7 @@ class ApiTrackLog with WidgetsBindingObserver {
   BatchSender? _sender;
   Timer? _timer;
   bool _flushing = false;
+  Future<void>? _initializing;
   bool _lifecycleAttached = false;
   int _insertsSincePurge = 0;
 
@@ -56,11 +57,37 @@ class ApiTrackLog with WidgetsBindingObserver {
 
   /// Mở SQLite, phục hồi log kẹt từ phiên trước và gửi ngay, chạy timer
   /// flush định kỳ. Gọi 1 lần lúc app start; gọi lại là no-op.
+  ///
+  /// KHÔNG BAO GIỜ throw: không mở được DB (đĩa đầy, DB hỏng...) thì SDK
+  /// đứng yên ([isInitialized] = false, logCall / logFailure bỏ qua), gọi
+  /// init lại sau sẽ thử lại. Logging không được phép làm hỏng app.
   Future<void> init(ApiTrackLogConfig config) async {
     if (isInitialized) return;
-    await _storage.open();
-    await _storage.resetSending(); // app kill giữa lúc gửi → gửi lại
-    await _storage.purge(config.retention, config.maxRows);
+    // Gọi chồng nhau: chờ chung một lượt init.
+    final running = _initializing;
+    if (running != null) return running;
+    final f = _init(config);
+    _initializing = f;
+    try {
+      await f;
+    } finally {
+      _initializing = null;
+    }
+  }
+
+  Future<void> _init(ApiTrackLogConfig config) async {
+    try {
+      await _storage.open();
+    } catch (e) {
+      _debugLog('open storage error: $e');
+      return;
+    }
+    try {
+      await _storage.resetSending(); // app kill giữa lúc gửi → gửi lại
+      await _storage.purge(config.retention, config.maxRows);
+    } catch (e) {
+      _debugLog('recover storage error: $e'); // vẫn ghi / gửi được
+    }
     _sender = BatchSender(
       endpoint: () => config.endpoint,
       apiKey: config.apiKey,
@@ -127,6 +154,25 @@ class ApiTrackLog with WidgetsBindingObserver {
     String responseBody = '',
   }) {
     if (!isInitialized) return;
+    try {
+      _logCall(method, url, statusCode, durationMs, requestSize, responseSize,
+          errorMessage, curl, responseBody);
+    } catch (e) {
+      _debugLog('logCall error: $e'); // không bao giờ làm vỡ flow gọi API
+    }
+  }
+
+  void _logCall(
+    String method,
+    String url,
+    int statusCode,
+    int durationMs,
+    int requestSize,
+    int responseSize,
+    String errorMessage,
+    String curl,
+    String responseBody,
+  ) {
     final isError = statusCode < 200 || statusCode >= 400;
     final entry = {
       ..._base(method, url, durationMs),
@@ -155,6 +201,21 @@ class ApiTrackLog with WidgetsBindingObserver {
     int requestSize = 0,
   }) async {
     if (!isInitialized) return;
+    try {
+      await _logFailure(method, url, error, durationMs, curl, requestSize);
+    } catch (e) {
+      _debugLog('logFailure error: $e'); // không bao giờ làm vỡ flow gọi API
+    }
+  }
+
+  Future<void> _logFailure(
+    String method,
+    String url,
+    Object error,
+    int durationMs,
+    String curl,
+    int requestSize,
+  ) async {
     final c = classifyError(error);
     final entry = {
       ..._base(method, url, durationMs),

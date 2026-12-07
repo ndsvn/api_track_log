@@ -14,6 +14,10 @@
   gửi vào endpoint log API.
 - `ApiTrackLog` dùng chung DB / bộ gửi với `DurableQueue`; hành vi log API
   không đổi.
+- `init` / `logCall` / `logFailure` KHÔNG BAO GIỜ throw: không mở được DB
+  (đĩa đầy, DB hỏng...) thì SDK đứng yên, log bị bỏ qua - app vẫn chạy bình
+  thường (trước đây init throw -> mỗi lần log là 1 lỗi async không ai bắt).
+  `init` gọi chồng nhau chờ chung một lượt.
 
 ## 1.1.1
 

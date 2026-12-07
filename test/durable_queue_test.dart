@@ -302,4 +302,50 @@ void main() {
     await ev.add({'e': 2}, urgent: true); // DB vẫn mở cho hàng còn lại
     expect((server.all.last as Map)['e'], 2);
   });
+
+  test(
+      'DB không mở được (đĩa đầy / DB hỏng): KHÔNG throw, app chạy bình thường',
+      () async {
+    // Thư mục DB trỏ vào 1 FILE -> openDatabase chắc chắn lỗi.
+    final bad = File(p.join(dir.path, 'not_a_dir'))..writeAsStringSync('x');
+    await databaseFactory.setDatabasesPath(bad.path);
+
+    // Log API: init không throw, SDK đứng yên, log bỏ qua không throw.
+    await ApiTrackLog.instance.init(ApiTrackLogConfig(
+      endpoint: server.url,
+      apiKey: 'k1',
+      env: 'qc',
+    ));
+    expect(ApiTrackLog.instance.isInitialized, isFalse);
+    ApiTrackLog.instance
+        .logCall(method: 'GET', url: 'u', statusCode: 500, durationMs: 1);
+    await ApiTrackLog.instance.logFailure(
+      method: 'GET',
+      url: 'https://x/y',
+      error: const SocketException('boom'),
+      durationMs: 1,
+    );
+
+    // Event: lùi về RAM, vẫn gửi được.
+    final x = await q();
+    await x.add({'e': 'order_created'}, urgent: true);
+    expect(server.all, [
+      {'e': 'order_created'},
+    ]);
+  });
+
+  test('hiệu năng: ghi 1.000 event (SQLite thật)', () async {
+    final x = await q();
+    final sw = Stopwatch()..start();
+    for (var i = 0; i < 1000; i++) {
+      await x.add({'EventName': 'screen_view', 'screen': 'S$i', 'i': i});
+    }
+    final perAddUs = sw.elapsedMicroseconds / 1000;
+    // ignore: avoid_print
+    print(
+        'add(): ${perAddUs.toStringAsFixed(0)} µs / event (await xong ghi đĩa)');
+    expect(perAddUs, lessThan(5000));
+    await x.flush();
+    expect(server.all.length, 1000);
+  });
 }
